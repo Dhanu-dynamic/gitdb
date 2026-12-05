@@ -627,10 +627,16 @@ def apply_delta_data(src_buf, src_buf_size, delta_buf, delta_buf_size, write):
     :param delta_buf_size: size for the delta buffer in bytes
     :param delta_buf: random access delta data
     :param write: write method taking a chunk of bytes
+    :return: amount of target bytes written
+    :raise ValueError: if the delta is malformed
 
     **Note:** transcribed to python from the similar routine in patch-delta.c"""
     i = 0
+    tbw = 0                                             # amount of target bytes written
     db = delta_buf
+    if src_buf_size > len(src_buf):
+        raise ValueError("delta was made against a %i byte source, but only %i bytes are available"
+                         % (src_buf_size, len(src_buf)))
     while i < delta_buf_size:
         c = db[i]
         i += 1
@@ -664,18 +670,27 @@ def apply_delta_data(src_buf, src_buf_size, delta_buf, delta_buf_size, write):
             rbound = cp_off + cp_size
             if (rbound < cp_size or
                     rbound > src_buf_size):
-                break
+                raise ValueError("delta copy command reads %i bytes at offset %i, past the end of the %i byte source"
+                                 % (cp_size, cp_off, src_buf_size))
             write(src_buf[cp_off:cp_off + cp_size])
+            tbw += cp_size
         elif c:
+            if i + c > delta_buf_size:
+                raise ValueError("delta insert command wants %i bytes, but only %i are left in the delta"
+                                 % (c, delta_buf_size - i))
             write(db[i:i + c])
             i += c
+            tbw += c
         else:
             raise ValueError("unexpected delta opcode 0")
         # END handle command byte
     # END while processing delta data
 
     # yes, lets use the exact same error message that git uses :)
-    assert i == delta_buf_size, "delta replay has gone wild"
+    if i != delta_buf_size:
+        raise ValueError("delta replay has gone wild")
+
+    return tbw
 
 
 def is_equal_canonical_sha(canonical_length, match, sha1):

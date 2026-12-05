@@ -468,6 +468,10 @@ class DeltaApplyReader(LazyMixin):
         # For the actual copying, we use a seek and write pattern of buffer
         # slices.
         final_target_size = None
+        # number of bytes of bbuf that actually hold base data. The buffers are
+        # recycled for every link of the chain and never cleared, so anything
+        # beyond this is leftover from an earlier delta in the chain.
+        base_valid_size = self._bstream.size
         for (dbuf, offset, src_size, target_size), dstream in zip(reversed(buffer_info_list), reversed(self._dstreams)):
             # allocate a buffer to hold all delta data - fill in the data for
             # fast access. We do this as we know that reading individual bytes
@@ -479,11 +483,18 @@ class DeltaApplyReader(LazyMixin):
             # read the rest from the stream. The size we give is larger than necessary
             stream_copy(dstream.read, ddata.write, dstream.size, 256 * mmap.PAGESIZE)
 
+            if src_size != base_valid_size:
+                raise ValueError("delta was made against a %i byte base, but its base object has %i bytes"
+                                 % (src_size, base_valid_size))
+
             #######################################################################
             if 'c_apply_delta' in globals():
                 c_apply_delta(bbuf, ddata, tbuf)
             else:
-                apply_delta_data(bbuf, src_size, ddata, len(ddata), tbuf.write)
+                dbw = apply_delta_data(bbuf, src_size, ddata, len(ddata), tbuf.write)
+                if dbw != target_size:
+                    raise ValueError("delta produced %i bytes, but declares a target size of %i"
+                                     % (dbw, target_size))
             #######################################################################
 
             # finally, swap out source and target buffers. The target is now the
@@ -491,6 +502,7 @@ class DeltaApplyReader(LazyMixin):
             bbuf, tbuf = tbuf, bbuf
             bbuf.seek(0)
             tbuf.seek(0)
+            base_valid_size = target_size
             final_target_size = target_size
         # END for each delta to apply
 

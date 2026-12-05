@@ -14,8 +14,11 @@ from gitdb.test.lib import (
 
 from gitdb import (
     DecompressMemMapReader,
+    DeltaApplyReader,
     FDCompressedSha1Writer,
     LooseObjectDB,
+    ODeltaPackStream,
+    OPackStream,
     Sha1Writer,
     MemoryDB,
     IStream,
@@ -30,6 +33,44 @@ from gitdb.typ import (
 import tempfile
 import os
 from io import BytesIO
+
+
+def _msb_size(size):
+    """Encode size the way a delta header does"""
+    out = bytearray()
+    c = size & 0x7f
+    size >>= 7
+    while size:
+        out.append(c | 0x80)
+        c = size & 0x7f
+        size >>= 7
+    # END until size is consumed
+    out.append(c)
+    return bytes(out)
+
+
+def _delta_insert(data):
+    """:return: delta command inserting the given data verbatim"""
+    assert 0 < len(data) < 0x80
+    return bytes([len(data)]) + data
+
+
+def _delta_copy(offset, size):
+    """:return: delta command copying size bytes from offset in the base"""
+    assert offset < 0x100 and size < 0x100
+    return bytes([0x80 | 0x01 | 0x10, offset, size])
+
+
+def _delta_stream(delta):
+    """:return: stream yielding the given delta data, as the pack reader produces it"""
+    return ODeltaPackStream(0, 6, len(delta), None,
+                            DecompressMemMapReader(zlib.compress(delta), False, len(delta)))
+
+
+def _base_stream(data):
+    """:return: stream yielding the given undeltified object data"""
+    return OPackStream(0, 3, len(data),
+                       DecompressMemMapReader(zlib.compress(data), False, len(data)))
 
 
 class TestStream(TestBase):
@@ -198,3 +239,39 @@ class TestStream(TestBase):
                 f"chunk_size={chunk_size}: stream stopped at "
                 f"{reader._br}/{reader._s}"
             )
+
+    def test_delta_apply_reader_rejects_deltas_that_lie_about_their_sizes(self):
+        """A delta must not be able to serve recycled scratch memory as object data.
+
+        DeltaApplyReader hands every link of a delta chain the same two memory
+        maps, swapping them round and never clearing them. The sizes in a delta
+        header say how much of those buffers is real, so a delta that declares a
+        32 byte target while only ever writing 8 bytes used to get the remaining
+        24 bytes of whatever object was reconstructed in that buffer before,
+        returned as its own content. An out-of-range copy command had the same
+        effect, because apply_delta_data abandoned the rest of the delta instead
+        of failing.
+        """
+        base = b'PRIVATE-KEY-MATERIAL-DO-NOT-LEAK'
+        n = len(base)
+
+        # sanity: a well formed chain of two deltas still decodes
+        inner = _msb_size(n) + _msb_size(n) + _delta_insert(b'Y' * n)
+        outer = _msb_size(n) + _msb_size(n) + _delta_insert(b'Z' * n)
+        reader = DeltaApplyReader.new([_delta_stream(outer), _delta_stream(inner), _base_stream(base)])
+        assert reader.read() == b'Z' * n
+
+        # the outer delta declares a 32 byte target but writes only 8
+        short = _msb_size(n) + _msb_size(n) + _delta_insert(b'TOPDELTA')
+        reader = DeltaApplyReader.new([_delta_stream(short), _delta_stream(inner), _base_stream(base)])
+        self.assertRaises(ValueError, reader.read)
+
+        # the outer delta copies from beyond the end of its base
+        overrun = _msb_size(n) + _msb_size(n) + _delta_insert(b'TOPDELTA') + _delta_copy(200, 24)
+        reader = DeltaApplyReader.new([_delta_stream(overrun), _delta_stream(inner), _base_stream(base)])
+        self.assertRaises(ValueError, reader.read)
+
+        # a delta claiming a base larger than the one it is applied to
+        liar = _msb_size(n * 2) + _msb_size(n) + _delta_insert(b'Z' * n)
+        reader = DeltaApplyReader.new([_delta_stream(liar), _base_stream(base)])
+        self.assertRaises(ValueError, reader.read)
