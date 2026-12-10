@@ -23,7 +23,7 @@ from gitdb.base import (
 )
 
 from gitdb.fun import delta_types
-from gitdb.exc import UnsupportedOperation
+from gitdb.exc import AmbiguousObjectName, UnsupportedOperation
 from gitdb.util import to_bin_sha
 
 import pytest
@@ -127,6 +127,17 @@ class TestPack(TestBase):
             index = PackIndexFile(indexfile)
             self._assert_index_file(index, version, size)
         # END run tests
+
+    def test_ambiguous_partial_sha(self):
+        # 31f08c4056b2f71b56bd7b439450dbba4e750fe9 and 31ff491b7448f69385cddb640819e7ea14e2fb3e
+        # both live in this index, so the 3 character abbreviation they share must not
+        # resolve to either of them
+        index = PackIndexFile(self.packindexfile_v1[0])
+        self.assertRaises(AmbiguousObjectName, index.partial_sha_to_index, to_bin_sha('31f0'), 3)
+
+        # one more character is enough to tell them apart
+        full_sha = to_bin_sha('31f08c4056b2f71b56bd7b439450dbba4e750fe9')
+        assert index.sha(index.partial_sha_to_index(to_bin_sha('31f08c'), 6)) == full_sha
 
     def test_pack(self):
         # there is this special version 3, but apparently its like 2 ...

@@ -479,10 +479,10 @@ class PackIndexFile(LazyMixin):
         if lo < self.size():
             cur_sha = get_sha(lo)
             if is_equal_canonical_sha(canonical_length, partial_bin_sha, cur_sha):
-                next_sha = None
-                if lo + 1 < self.size():
-                    next_sha = get_sha(lo + 1)
-                if next_sha and next_sha == cur_sha:
+                # shas are sorted, so a second object with the same abbreviation
+                # can only be the next entry
+                if lo + 1 < self.size() and \
+                        is_equal_canonical_sha(canonical_length, partial_bin_sha, get_sha(lo + 1)):
                     raise AmbiguousObjectName(partial_bin_sha)
                 return lo
             # END if we have a match
